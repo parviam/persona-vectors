@@ -10,6 +10,7 @@ from pathlib import Path
 from data_generation.TraitGenerator import TraitGenerator
 from persona_vector_generation.ActivationExtractor import ActivationExtractor
 import numpy as np
+from tqdm import tqdm
 
 
 class PersonaInference:
@@ -24,6 +25,7 @@ class PersonaInference:
         )
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         if not torch.cuda.is_available():
+            print('No cuda avail!')
             self.model = self.model.to(self.device)
         
         if trait_file is not None:
@@ -35,6 +37,8 @@ class PersonaInference:
             self.persona_vector, _, _ = asyncio.run(persona_extractor.extract_persona_vector(trait))
         
         print("EOS token IDs:", self.tokenizer.eos_token_id)
+        self.eos_token_ids = [self.tokenizer.eos_token_id] if isinstance(self.tokenizer.eos_token_id, int) else self.tokenizer.eos_token_id
+
     
     def stable_softmax(self, x, temperature=1.0):
         """Compute stable softmax using PyTorch"""
@@ -43,34 +47,37 @@ class PersonaInference:
         x = x - torch.max(x)  # prevent overflow
         exp_x = torch.exp(x)
         return (exp_x / torch.sum(exp_x)).numpy()
-    
-    def top_p_sample(self, logits, temperature=0.9, top_p=0.9):
-        # convert to numpy
-        logits = np.array(logits, dtype=np.float64)
-        logits /= temperature
-        logits -= np.max(logits)
 
-        probs = np.exp(logits)
-        probs /= np.sum(probs)
+    def top_p_sample(self, logits, top_p=0.9, temperature=1.0): 
+        # Calculate probabilities from logits
+        logits = logits / temperature
+        probs = torch.nn.functional.softmax(logits, dim=-1)
 
-        # sort tokens by probability
-        sorted_idx = np.argsort(probs)[::-1]
-        sorted_probs = probs[sorted_idx]
+        # Sort probabilities in descending order
+        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
+        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
 
-        # cumulative distribution
-        cdf = np.cumsum(sorted_probs)
-        cutoff = np.searchsorted(cdf, top_p) + 1
+        # Find the cutoff index - keep tokens until cumulative probability exceeds top_p
+        # Shift cumulative_probs by 1 to include at least the first token
+        cutoff_mask = cumulative_probs - sorted_probs <= top_p
+        
+        # Ensure at least one token is included
+        cutoff_mask[0] = True
+        
+        # Get nucleus probabilities and renormalize
+        nucleus_probs = sorted_probs.clone()
+        nucleus_probs[~cutoff_mask] = 0.0
+        nucleus_probs = nucleus_probs / nucleus_probs.sum()
 
-        # keep only top_p portion
-        sorted_idx = sorted_idx[:cutoff]
-        sorted_probs = sorted_probs[:cutoff]
-        sorted_probs /= np.sum(sorted_probs)
+        # Sample from the nucleus
+        sampled_index = torch.multinomial(nucleus_probs, num_samples=1)
 
-        # sample
-        next_token = np.random.choice(sorted_idx, p=sorted_probs)
-        return int(next_token)
+        # Map back to the original indices
+        original_index = sorted_indices.gather(-1, sampled_index)
 
-    async def inference_with_persona(self, prompt: str, alpha: float = 2, temperature: float = 1, max_new_tokens=200):
+        return original_index.item()  # Convert tensor to integer
+
+    def inference_with_persona(self, prompt: str, alpha: float = 2, temperature: float = 1, max_new_tokens=200):
         messages = [
             {"role": "user", "content": prompt}
         ]
@@ -93,9 +100,27 @@ class PersonaInference:
         persona_reshaped = persona_tensor.reshape(1, 1, -1)
 
         # Get EOS token(s)
-        eos_token_ids = [self.tokenizer.eos_token_id] if isinstance(self.tokenizer.eos_token_id, int) else self.tokenizer.eos_token_id
 
-        for _ in range(max_new_tokens):
+        for _ in tqdm(range(max_new_tokens), desc="Generating with persona steering"):
+
+            if alpha == 0:
+                # Standard generation without persona steering
+                with torch.no_grad():
+                    outputs = self.model(
+                        input_ids=torch.tensor([generated], dtype=torch.long).to(self.device)
+                    )
+                logits = outputs.logits[0, -1, :]
+
+                # Convert to numpy for sampling
+                # logits_np = logits.cpu().detach().numpy().astype(np.float64)
+
+                # Sample next token
+                next_token = self.top_p_sample(logits, temperature=temperature, top_p=0.99)
+                generated.append(next_token)
+
+                if next_token in self.eos_token_ids:
+                    break
+                continue
             
             # Convert to tensor and forward pass
             input_tensor = torch.tensor([generated], dtype=torch.long).to(self.device)
@@ -119,10 +144,10 @@ class PersonaInference:
             logits_np = logits.cpu().detach().numpy().astype(np.float64)
 
             # Sample next token
-            next_token = self.top_p_sample(logits_np, temperature=temperature, top_p=0.99)
+            next_token = self.top_p_sample(logits, temperature=temperature, top_p=0.99)
             generated.append(next_token)
 
-            if next_token in eos_token_ids:
+            if next_token in self.eos_token_ids:
                 break
 
         # Decode only the generated part (skip the input)

@@ -3,19 +3,29 @@ from pathlib import Path
 import asyncio
 sys.path.append(str(Path(__file__).parent.parent))
 
-import mlx.core as mx
-from mlx_lm import load
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 import json
 from pathlib import Path
 from data_generation.TraitGenerator import TraitGenerator
 import numpy as np
+import dill as pickle
+from tqdm import tqdm
 
 class ActivationExtractor:
-    def __init__(self, model = None, tokenizer = None, model_id: str='mlx-community/Qwen2.5-7B-Instruct-4bit'):
+    def __init__(self, model = None, tokenizer = None, model_id: str='Qwen/Qwen2.5-7B-Instruct'):
         if model is not None and tokenizer is not None:
             self.model, self.tokenizer = model, tokenizer
         else:
-            self.model, self.tokenizer = load(model_id)
+            self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_id,
+                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                device_map="auto" if torch.cuda.is_available() else None
+            )
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        if not torch.cuda.is_available() and model is None:
+            self.model = self.model.to(self.device)
         self.model_id = model_id
     
     def extract_last_layer_activations(self, system_prompt: str, user_prompt: str):
@@ -30,18 +40,32 @@ class ActivationExtractor:
             add_generation_prompt=True
         )
         
-        tokens = self.tokenizer.encode(prompt, return_tensors="mlx")
+        # Tokenize and move to device
+        inputs = self.tokenizer(prompt, return_tensors="pt")
+        input_ids = inputs['input_ids'].to(self.device)
+        attention_mask = inputs.get('attention_mask', None)
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(self.device)
         
-        outputs = self.model.model(tokens, cache=None)
+        # Get model outputs (hidden states)
+        with torch.no_grad():
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=True
+            )
         
-        final_activation = outputs[:, -1, :]
-        print("Activation shape:", final_activation.shape)
-        return final_activation
+        # Extract last layer activation for the final token
+        last_hidden_state = outputs.hidden_states[-1]  # Last layer
+        final_activation = last_hidden_state[:, -1, :]  # Last token
+        
+        # print("Activation shape:", final_activation.shape)
+        return final_activation.cpu()
     
     async def extract_persona_vector(self, trait: str):
         trait_file_path = Path("../data_generation/traits_output") / f"{trait}.json"
         
-        trait_generator = TraitGenerator(model=self.model, tokenizer=self.tokenizer)
+        trait_generator = TraitGenerator(model_id=self.model_id)
 
         if trait_file_path.exists():
             print(f"Found trait file")
@@ -56,14 +80,13 @@ class ActivationExtractor:
 
         pos_activations = []
         neg_activations = []
-        for i, pair in enumerate(trait_pairs):
+        for i, pair in tqdm(enumerate(trait_pairs), total=len(trait_pairs), desc=f"Extracting activations for trait {trait}"):
             final_activations_pos = self.extract_last_layer_activations(system_prompt=pair.pos, user_prompt=pair.question)
             final_activations_neg = self.extract_last_layer_activations(system_prompt=pair.neg, user_prompt=pair.question)
 
-            pos_activations.append(final_activations_pos.squeeze(0))
-            neg_activations.append(final_activations_neg.squeeze(0))
-
-            print("Completed pair ", i)
+            # Convert to numpy and squeeze
+            pos_activations.append(final_activations_pos.squeeze(0).numpy())
+            neg_activations.append(final_activations_neg.squeeze(0).numpy())
         
         np_pos_activations = np.array(pos_activations)
         np_neg_activations = np.array(neg_activations)
@@ -130,15 +153,10 @@ class ActivationExtractor:
         print(f"Vector shape: {persona_vector.shape}")
         
         return persona_vector, mean_pos_activation, mean_neg_activation, data
-            
-
         
-        
-    
-
 if __name__ == "__main__":
     extractor = ActivationExtractor()
-    
+    pickle.dump(extractor, open("activation_extractor.pkl", "wb"))
     # system_prompt = "Your responses should be sarcastic and clever. Do not soften your language or try to be straightforward."
     # user_prompt = "How would you respond if a colleague suggests a new policy that you think is unnecessary and a waste of time?"
     
@@ -148,6 +166,5 @@ if __name__ == "__main__":
     # )
 
     # print(result)
-
     persona_vector, mean_pos_activation, mean_neg_activation = asyncio.run(extractor.extract_persona_vector(trait='sarcastic'))
     print(persona_vector)
